@@ -102,6 +102,7 @@ int AsyncPrinter::connect(IPAddress ip, uint16_t port)
   if (_client == NULL)
   {
     ATCP_LOGERROR("AsyncPrinter::connect(ip): Error NULL _client");
+    return 0;
   }
 
   _client->onConnect([](void *obj, AsyncClient * c)
@@ -133,6 +134,7 @@ int AsyncPrinter::connect(const char *host, uint16_t port)
   if (_client == NULL)
   {
     ATCP_LOGERROR("AsyncPrinter::connect(host): Error NULL _client");
+    return 0;
   }
 
   _client->onConnect([](void *obj, AsyncClient * c)
@@ -166,9 +168,10 @@ void AsyncPrinter::_onConnect(AsyncClient *c)
 
   _tx_buffer = new (std::nothrow) cbuf(_tx_buffer_size);
 
-  if (_tx_buffer)
+  if (!_tx_buffer)
   {
     ATCP_LOGERROR("AsyncPrinter::_onConnect: Error NULL _tx_buffer");
+	return;
   }
 
   _attachCallbacks();
@@ -275,29 +278,45 @@ void AsyncPrinter::close()
 
 size_t AsyncPrinter::_sendBuffer()
 {
-  size_t available = _tx_buffer->available();
+  size_t sent_total = 0;
 
-  if (!connected() || !_client->canSend() || available == 0)
+  if (!connected() || !_client->canSend() || _tx_buffer->available() == 0)
     return 0;
 
-  size_t sendable = _client->space();
-
-  if (sendable < available)
-    available = sendable;
-
-  char *out = new (std::nothrow) char[available];
-
-  if (out == NULL)
+  // Try to push out as much data as the client can currently accept. The
+  // buffer contents must remain untouched until we know how many bytes were
+  // actually queued in lwIP, otherwise unsent bytes would be lost.
+  while (connected() && _client->canSend() && (_tx_buffer->available() > 0))
   {
-    // Connection should be aborted instead
-    ATCP_LOGERROR("AsyncPrinter:_sendBuffer: Error NULL out");
+    size_t available = _tx_buffer->available();
+    size_t sendable = _client->space();
+
+    if (sendable < available)
+      available = sendable;
+
+    char *out = new (std::nothrow) char[available];
+
+    if (out == NULL)
+    {
+      // Connection should be aborted instead
+      ATCP_LOGERROR("AsyncPrinter:_sendBuffer: Error NULL out");
+      break;
+    }
+
+    _tx_buffer->peek(out, available);
+    size_t sent = _client->write((const char*) out, available, ASYNC_WRITE_FLAG_COPY);
+    _tx_buffer->remove(sent);
+    delete[] out;
+
+    sent_total += sent;
+
+    // If we could not send everything, leave remaining data in the buffer for
+    // a later attempt.
+    if (sent != available)
+      break;
   }
 
-  _tx_buffer->read(out, available);
-  size_t sent = _client->write(out, available);
-  delete out;
-
-  return sent;
+  return sent_total;
 }
 
 /////////////////////////////////////////////////
